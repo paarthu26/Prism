@@ -1,4 +1,4 @@
 fastapi
 uvicorn
 google-cloud-firestore
-google-cloud-aiplatform[vertexai]
+google-genai>=2.0.0
