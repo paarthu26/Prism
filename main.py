@@ -194,84 +194,102 @@ async def chat(request: Request):
         image_base64 = body.get("image_base64", None)
         image_mime = body.get("image_mime", None)
 
-        import vertexai
-        from vertexai.generative_models import GenerativeModel, Tool, FunctionDeclaration, Part, Content
-        vertexai.init(project="autonomic-agent01", location="us-central1")
-        
-        vtools = Tool(function_declarations=[
-            FunctionDeclaration(name=f["name"], description=f["description"], parameters=f["parameters"])
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(vertexai=True, project="autonomic-agent01", location="us-central1")
+        vtools = types.Tool(function_declarations=[
+            types.FunctionDeclaration(
+                name=f["name"],
+                description=f["description"],
+                parameters_json_schema=f["parameters"]
+            )
             for f in TOOL_DECLARATIONS["function_declarations"]
         ])
-        model = GenerativeModel(model_name="gemini-2.5-flash", system_instruction=SYSTEM_PROMPT, tools=[vtools])
-        
-        chat_history = []
+
+        contents = []
         for h in history:
             role = h.get("role", "user")
+            if role == "assistant":
+                role = "model"
             parts = h.get("parts", [])
-            text = ""
+            text_part = ""
             if parts:
-                text = parts[0].get("text", "") if isinstance(parts[0], dict) else str(parts[0])
-            if text:
-                chat_history.append(Content(role=role, parts=[Part.from_text(text)]))
-        
-        chat_session = model.start_chat(history=chat_history)
-        
+                text_part = parts[0].get("text", "") if isinstance(parts[0], dict) else str(parts[0])
+            if text_part:
+                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=text_part)]))
+
         if image_base64 and image_mime:
             if "," in image_base64:
                 image_base64 = image_base64.split(",")[1]
             img_bytes = base64.b64decode(image_base64)
-            img_part = Part.from_bytes(data=img_bytes, mime_type=image_mime)
+            img_part = types.Part.from_bytes(data=img_bytes, mime_type=image_mime)
             text_prompt = user_message if user_message else "Analyze this meal, estimate macros, and log it."
-            response = chat_session.send_message([img_part, text_prompt])
+            user_parts = [img_part, types.Part.from_text(text=text_prompt)]
         else:
-            response = chat_session.send_message(user_message)
-            
+            user_parts = [types.Part.from_text(text=user_message)]
+        contents.append(types.Content(role="user", parts=user_parts))
+
+        generation_config = types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            tools=[vtools]
+        )
+        response = client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=contents,
+            config=generation_config
+        )
+
         tools_called = []
         for _ in range(10):
-            fn_call = None
-            try:
-                for part in response.candidates[0].content.parts:
-                    if hasattr(part, "function_call"):
-                        fc = part.function_call
-                        if fc is not None and hasattr(fc, "name") and fc.name:
-                            fn_call = fc
-                            break
-            except (IndexError, AttributeError):
-                pass
-            if fn_call is None:
-                final_text = ""
-                try:
-                    final_text = "".join(p.text for p in response.candidates[0].content.parts if hasattr(p, "text") and p.text)
-                except Exception:
-                    pass
-                return JSONResponse({"reply": final_text or "Done.", "tools_called": tools_called})
-            
-            fn_name = fn_call.name
-            fn_args = dict(fn_call.args)
-            tools_called.append({"name": fn_name, "args": fn_args})
-            
-            if fn_name == "log_daily_state":
-                fn_result = log_daily_state(username, **fn_args)
-            elif fn_name == "update_workout":
-                fn_result = update_workout(username, **fn_args)
-            elif fn_name == "get_current_state":
-                fn_result = get_current_state(username)
-            elif fn_name == "log_meal_plan":
-                fn_result = log_meal_plan(username, **fn_args)
-            elif fn_name == "get_meal_plan":
-                fn_result = get_meal_plan(username)
-            elif fn_name == "log_body_stats":
-                fn_result = log_body_stats(username, **fn_args)
-            elif fn_name == "get_weekly_summary":
-                fn_result = get_weekly_summary(username)
-            elif fn_name == "log_water_intake":
-                fn_result = log_water_intake(username, **fn_args)
-            else:
-                fn_result = "Unknown function"
+            function_calls = response.function_calls or []
+            if not function_calls:
+                return JSONResponse({
+                    "reply": response.text or "Done.",
+                    "tools_called": tools_called
+                })
 
-            response = chat_session.send_message(
-                Part.from_function_response(name=fn_name, response={"result": fn_result})
+            # Preserve the model's tool-call turn before sending tool results.
+            contents.append(response.candidates[0].content)
+            function_responses = []
+            for fn_call in function_calls:
+                fn_name = fn_call.name
+                fn_args = dict(fn_call.args or {})
+                tools_called.append({"name": fn_name, "args": fn_args})
+
+                if fn_name == "log_daily_state":
+                    fn_result = log_daily_state(username, **fn_args)
+                elif fn_name == "update_workout":
+                    fn_result = update_workout(username, **fn_args)
+                elif fn_name == "get_current_state":
+                    fn_result = get_current_state(username)
+                elif fn_name == "log_meal_plan":
+                    fn_result = log_meal_plan(username, **fn_args)
+                elif fn_name == "get_meal_plan":
+                    fn_result = get_meal_plan(username)
+                elif fn_name == "log_body_stats":
+                    fn_result = log_body_stats(username, **fn_args)
+                elif fn_name == "get_weekly_summary":
+                    fn_result = get_weekly_summary(username)
+                elif fn_name == "log_water_intake":
+                    fn_result = log_water_intake(username, **fn_args)
+                else:
+                    fn_result = "Unknown function"
+
+                function_responses.append(
+                    types.Part.from_function_response(
+                        name=fn_name,
+                        response={"result": fn_result}
+                    )
+                )
+
+            contents.append(types.Content(role="user", parts=function_responses))
+            response = client.models.generate_content(
+                model="gemini-3.8-flash",
+                contents=contents,
+                config=generation_config
             )
+
         return JSONResponse({"reply": "Done.", "tools_called": tools_called})
     except Exception as e:
         return JSONResponse({"reply": f"Error: {str(e)}", "tools_called": []})
